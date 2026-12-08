@@ -141,10 +141,13 @@ enum class InitialTemperatureProfile
 /// Initial temperature perturbation.
 /// Choice between random noise and a spherical harmonic perturbation pattern, defined with parameters 'sph_degree_l' and 'sph_order_m'.
 /// Amplitudes for both cases are set with the parameter 'perturbation_amplitude', in fraction of global temperature difference.
+/// CYLINDER adds a (hot or cold) cylindrical anomaly with a radial axis, centred at (cylinder_lon_deg, cylinder_lat_deg)
+/// and at depth cylinder_center_depth_km, with diameter cylinder_diameter_km and height cylinder_height_km.
 enum class InitialPerturbation
 {
     NOISE,
-    SPHERICAL_HARMONICS
+    SPHERICAL_HARMONICS,
+    CYLINDER
 };
 
 struct InitialTemperatureParameters
@@ -176,6 +179,20 @@ struct InitialTemperatureParameters
     /// Number of layers is 2^(refinement_level_mesh_max + radial_extra_levels), so valid
     /// indices are 0 ... num_layers - 1.
     int sph_layer = -1;
+
+    /// Cylindrical anomaly (perturbation == CYLINDER). The cylinder axis is the radial line through
+    /// (lon, lat); its centre sits at the given depth below the surface. Inside the cylinder,
+    /// T += perturbation_amplitude (fraction of the global temperature difference; negative = cold).
+    /// Lengths are in km, or in nondimensional mesh units if --nondim-input is set.
+    /// The default places a 600 km wide, 400 km tall cylinder beneath Iceland, centred at 350 km depth.
+    double cylinder_lon_deg          = -18.0;
+    double cylinder_lat_deg          = 64.8;
+    double cylinder_diameter_km      = 600.0;
+    double cylinder_height_km        = 400.0;
+    double cylinder_center_depth_km  = 350.0;
+    /// Width of a smooth (smoothstep) transition across the cylinder walls/caps, centred on the nominal
+    /// boundary. 0 = sharp step.
+    double cylinder_edge_width_km    = 0.0;
 };
 
 // Work in progress
@@ -368,6 +385,17 @@ struct IOParameters
     bool no_radial_profiles = false;
 };
 
+/// Response kernels of the surface and CMB topography to a δ-function density forcing (see topography_kernels.hpp).
+/// Uses sph_degree_l / sph_order_m of the initial temperature as the forcing harmonic. If enabled, the app only
+/// runs the kernel loop (one Stokes solve per forcing shell) and exits without time stepping.
+struct TopographyKernelParameters
+{
+    bool enabled = false;
+
+    /// Only every n-th interior shell (counted from the CMB) is used as forcing shell.
+    int shell_stride = 1;
+};
+
 // This struct holds options that might be useful for debugging, benchmarking, etc., but are not intended to appear at the surface for 'standard' use.
 struct DeveloperOptions
 {
@@ -389,6 +417,7 @@ struct Parameters
     PhysicsParameters            physics_parameters;
     TimeSteppingParameters       time_stepping_parameters;
     IOParameters                 io_parameters;
+    TopographyKernelParameters   kernel_parameters;
     DeveloperOptions             devel_parameters;
 
     std::string output_config_file;
@@ -789,14 +818,15 @@ inline util::Result< std::variant< CLIHelp, Parameters > > parse_parameters( int
     std::map< std::string, InitialPerturbation > init_temp_perturbation_map{
         { "noise", InitialPerturbation::NOISE },
         { "spherical-harmonics", InitialPerturbation::SPHERICAL_HARMONICS },
-        { "sph", InitialPerturbation::SPHERICAL_HARMONICS } };
+        { "sph", InitialPerturbation::SPHERICAL_HARMONICS },
+        { "cylinder", InitialPerturbation::CYLINDER } };
 
     add_option_with_default(
         app, "--initial-temperature-perturbation", parameters.physics_parameters.initial_temperature.perturbation )
         ->transform( CLI::CheckedTransformer( init_temp_perturbation_map, CLI::ignore_case ) )
         ->default_val( "spherical-harmonics" )
         ->group( "Initial Temperature" )
-        ->description( "'noise' or 'spherical-harmonics' / 'sph' perturbation." );
+        ->description( "'noise', 'spherical-harmonics' / 'sph' or 'cylinder' perturbation." );
 
     add_option_with_default(
         app, "--perturbation-amplitude", parameters.physics_parameters.initial_temperature.perturbation_amplitude )
@@ -837,6 +867,42 @@ inline util::Result< std::variant< CLIHelp, Parameters > > parse_parameters( int
             "Number of layers is 2^(refinement-level-mesh-max + radial-extra-levels), e.g. 16 for level 5 and 32 for "
             "level 6 with the default radial-extra-levels = -1. Perturbs the nodes on both shells bounding the layer "
             "(except the CMB/surface shells) without boundary tapering. -1 = whole domain." );
+
+    add_option_with_default(
+        app, "--initial-temperature-cylinder-lon", parameters.physics_parameters.initial_temperature.cylinder_lon_deg )
+        ->group( "Initial Temperature" )
+        ->description( "Longitude (deg, east positive) of the cylinder axis for '--initial-temperature-perturbation cylinder'." );
+
+    add_option_with_default(
+        app, "--initial-temperature-cylinder-lat", parameters.physics_parameters.initial_temperature.cylinder_lat_deg )
+        ->group( "Initial Temperature" )
+        ->description( "Latitude (deg, north positive) of the cylinder axis." );
+
+    add_option_with_default(
+        app,
+        "--initial-temperature-cylinder-diameter",
+        parameters.physics_parameters.initial_temperature.cylinder_diameter_km )
+        ->group( "Initial Temperature" )
+        ->description( "Cylinder diameter D in km (nondimensional if --nondim-input)." );
+
+    add_option_with_default(
+        app, "--initial-temperature-cylinder-height", parameters.physics_parameters.initial_temperature.cylinder_height_km )
+        ->group( "Initial Temperature" )
+        ->description( "Cylinder height H (along the radial axis) in km (nondimensional if --nondim-input)." );
+
+    add_option_with_default(
+        app,
+        "--initial-temperature-cylinder-depth",
+        parameters.physics_parameters.initial_temperature.cylinder_center_depth_km )
+        ->group( "Initial Temperature" )
+        ->description( "Depth of the cylinder centre below the surface in km (nondimensional if --nondim-input)." );
+
+    add_option_with_default(
+        app,
+        "--initial-temperature-cylinder-edge-width",
+        parameters.physics_parameters.initial_temperature.cylinder_edge_width_km )
+        ->group( "Initial Temperature" )
+        ->description( "Width of the smooth transition across the cylinder boundary in km (0 = sharp edge)." );
 
     ///////////////////////////
     /// Time discretization ///
@@ -1007,6 +1073,21 @@ inline util::Result< std::variant< CLIHelp, Parameters > > parse_parameters( int
     add_flag_with_default( app, "--no-radial-profiles", parameters.io_parameters.no_radial_profiles )
         ->group( "I/O" )
         ->description( "Disable radial profile output." );
+
+    //////////////////////////
+    /// Topography kernels ///
+    //////////////////////////
+
+    add_flag_with_default( app, "--topography-kernel", parameters.kernel_parameters.enabled )
+        ->group( "Topography Kernels" )
+        ->description(
+            "Compute the response kernels of the surface and CMB topography to a delta-function forcing of degree "
+            "--initial-temperature-sph-degree / order --initial-temperature-sph-order, placed on each interior "
+            "radial shell in turn (one Stokes solve per shell). Writes <outdir>/topography_kernel_l<l>_m<m>.csv "
+            "and exits without time stepping. Requires an incompressible model." );
+    add_option_with_default( app, "--topography-kernel-shell-stride", parameters.kernel_parameters.shell_stride )
+        ->group( "Topography Kernels" )
+        ->description( "Use only every n-th interior shell (counted from the CMB) as forcing shell." );
 
     //////////////////////////
     /// Developer settings ///

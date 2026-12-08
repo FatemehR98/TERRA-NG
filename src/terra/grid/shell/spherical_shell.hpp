@@ -58,8 +58,8 @@ std::vector< T > uniform_shell_radii( T r_min, T r_max, int num_shells )
 /// Returns a function
 /// \f[
 ///     f(s) := \begin{cases}
-///         s & k \leq 0 \\
-///         \frac{1}{2} \frac{\tanh( k( 2s-1 ) )}{\tanh(k) + 1} & k > 0
+///         s & k \leq 0
+///         \\ \frac{1}{2} \frac{\tanh( k( 2s-1 ) )}{\tanh(k) + 1} & k > 0
 ///     \end{cases}
 /// \f]
 ///
@@ -84,8 +84,8 @@ std::function< T( T ) > make_tanh_boundary_cluster( T k )
 /// Returns
 /// \f[
 ///     f(s) = \begin{cases}
-///         s & k \leq 0 \\
-///         1 - \dfrac{\tanh\!\big(k(1-s)\big)}{\tanh(k)} & k > 0
+///         s & k \leq 0
+///         \\ 1 - \dfrac{\tanh\!\big(k(1-s)\big)}{\tanh(k)} & k > 0
 ///     \end{cases}
 /// \f]
 /// which satisfies \f$f(0) = 0\f$, \f$f(1) = 1\f$, with small slope near
@@ -107,8 +107,8 @@ std::function< T( T ) > make_tanh_inner_cluster( T k )
 /// Returns
 /// \f[
 ///     f(s) = \begin{cases}
-///         s & k \leq 0 \\
-///         \dfrac{\tanh(k\,s)}{\tanh(k)} & k > 0
+///         s & k \leq 0
+///         \\ \dfrac{\tanh(k\,s)}{\tanh(k)} & k > 0
 ///     \end{cases}
 /// \f]
 /// which satisfies \f$f(0) = 0\f$, \f$f(1) = 1\f$, with large slope near

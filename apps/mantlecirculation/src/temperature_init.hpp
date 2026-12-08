@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,69 @@ struct ComputePowerLawProfile
         const ScalarType frac   = ( r_max_ - radius ) / ( r_max_ - r_min_ );
 
         radial_profile_( id, r ) = T_min_ + ( T_max_ - T_min_ ) * Kokkos::pow( frac, exponent_ );
+    }
+};
+
+/// Adds a cylindrical temperature anomaly whose axis is the radial line through the unit vector axis_.
+/// For a node at Cartesian position x:  s = x . axis (coordinate along the axis),
+/// rho = |x - s * axis| (perpendicular distance to the axis). The node is inside if
+/// |s - s_center| <= H/2 and rho <= D/2 (and s > 0, i.e. the same hemisphere as the axis).
+/// With edge_width > 0 the step is replaced by a smoothstep of that width centred on the boundary.
+struct CylinderPerturbationAdder
+{
+    ScalarType                                  eps_;
+    ScalarType                                  T_min_, T_max_;
+    ScalarType                                  axis_x_, axis_y_, axis_z_; // unit vector
+    ScalarType                                  s_center_;                 // radius of cylinder centre
+    ScalarType                                  half_height_, radius_, edge_width_;
+    Grid3DDataVec< ScalarType, 3 >              grid_;
+    Grid2DDataScalar< ScalarType >              radii_;
+    Grid4DDataScalar< ScalarType >              data_;
+    Grid4DDataScalar< grid::NodeOwnershipFlag > mask_;
+
+    KOKKOS_INLINE_FUNCTION
+    ScalarType profile( const ScalarType signed_dist_inside ) const
+    {
+        // signed_dist_inside > 0 inside, < 0 outside
+        if ( edge_width_ <= ScalarType( 0 ) )
+        {
+            return signed_dist_inside >= ScalarType( 0 ) ? ScalarType( 1 ) : ScalarType( 0 );
+        }
+        const ScalarType t =
+            Kokkos::clamp( signed_dist_inside / edge_width_ + ScalarType( 0.5 ), ScalarType( 0 ), ScalarType( 1 ) );
+        return t * t * ( ScalarType( 3 ) - ScalarType( 2 ) * t );
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    void operator()( const int id, const int x, const int y, const int r ) const
+    {
+        const auto process_owns_point = util::has_flag( mask_( id, x, y, r ), grid::NodeOwnershipFlag::OWNED );
+        if ( !process_owns_point )
+        {
+            data_( id, x, y, r ) = ScalarType( 0 );
+            return;
+        }
+
+        const dense::Vec< ScalarType, 3 > p = grid::shell::coords( id, x, y, r, grid_, radii_ );
+
+        const ScalarType s = p( 0 ) * axis_x_ + p( 1 ) * axis_y_ + p( 2 ) * axis_z_;
+        if ( s <= ScalarType( 0 ) )
+        {
+            return;
+        }
+        const ScalarType dx  = p( 0 ) - s * axis_x_;
+        const ScalarType dy  = p( 1 ) - s * axis_y_;
+        const ScalarType dz  = p( 2 ) - s * axis_z_;
+        const ScalarType rho = Kokkos::sqrt( dx * dx + dy * dy + dz * dz );
+
+        const ScalarType w_lateral = profile( radius_ - rho );
+        const ScalarType w_axial   = profile( half_height_ - Kokkos::abs( s - s_center_ ) );
+        const ScalarType w         = w_lateral * w_axial;
+
+        if ( w > ScalarType( 0 ) )
+        {
+            data_( id, x, y, r ) = Kokkos::clamp( data_( id, x, y, r ) + eps_ * w, T_min_, T_max_ );
+        }
     }
 };
 
@@ -266,6 +330,67 @@ void initialize_temperature_fields(
             // Communicate to ghost nodes
             communication::shell::send_recv( domain, T.grid_data(), communication::CommunicationReduction::MAX );
         }
+    }
+
+    else if ( init_temp.perturbation == InitialPerturbation::CYLINDER )
+    {
+        // Length scale: km -> nondimensional mesh units (or identity for nondimensional input).
+        const double L = prm.devel_parameters.nondimensional_input ?
+                             1.0 :
+                             1000.0 / prm.mesh_parameters.mantle_thickness_m;
+
+        const double deg2rad = M_PI / 180.0;
+        const double lon     = init_temp.cylinder_lon_deg * deg2rad;
+        const double lat     = init_temp.cylinder_lat_deg * deg2rad;
+
+        const double r_surface   = prm.mesh_parameters.radius_max;
+        const double s_center    = r_surface - init_temp.cylinder_center_depth_km * L;
+        const double half_height = 0.5 * init_temp.cylinder_height_km * L;
+        const double radius      = 0.5 * init_temp.cylinder_diameter_km * L;
+        const double edge_width  = init_temp.cylinder_edge_width_km * L;
+
+        if ( init_temp.cylinder_diameter_km <= 0.0 || init_temp.cylinder_height_km <= 0.0 )
+        {
+            Kokkos::abort( "Cylinder perturbation: diameter and height must be positive." );
+        }
+        if ( s_center <= prm.mesh_parameters.radius_min || s_center >= r_surface )
+        {
+            Kokkos::abort( "Cylinder perturbation: centre depth lies outside the mantle (CMB ... surface)." );
+        }
+
+        util::logroot << "Adding cylindrical perturbation: lon = " << init_temp.cylinder_lon_deg
+                      << " deg, lat = " << init_temp.cylinder_lat_deg << " deg, D = " << init_temp.cylinder_diameter_km
+                      << ", H = " << init_temp.cylinder_height_km << ", centre depth = "
+                      << init_temp.cylinder_center_depth_km << ", edge width = " << init_temp.cylinder_edge_width_km
+                      << ", amplitude = " << init_temp.perturbation_amplitude << std::endl;
+        if ( s_center - half_height < prm.mesh_parameters.radius_min || s_center + half_height > r_surface )
+        {
+            util::logroot << "WARNING: cylinder extends beyond the mantle; it is truncated at the boundaries."
+                          << std::endl;
+        }
+
+        Kokkos::parallel_for(
+            "CylinderPerturbationAdder",
+            grid::shell::local_domain_md_range_policy_nodes( domain ),
+            CylinderPerturbationAdder{
+                static_cast< ScalarType >( init_temp.perturbation_amplitude ),
+                prm.boundary_parameters.temperature_min,
+                prm.boundary_parameters.temperature_max,
+                static_cast< ScalarType >( std::cos( lat ) * std::cos( lon ) ),
+                static_cast< ScalarType >( std::cos( lat ) * std::sin( lon ) ),
+                static_cast< ScalarType >( std::sin( lat ) ),
+                static_cast< ScalarType >( s_center ),
+                static_cast< ScalarType >( half_height ),
+                static_cast< ScalarType >( radius ),
+                static_cast< ScalarType >( edge_width ),
+                coords_shell,
+                coords_radii,
+                T.grid_data(),
+                ownership_mask } );
+        Kokkos::fence();
+
+        // Communicate to ghost nodes
+        communication::shell::send_recv( domain, T.grid_data(), communication::CommunicationReduction::MAX );
     }
 }
 

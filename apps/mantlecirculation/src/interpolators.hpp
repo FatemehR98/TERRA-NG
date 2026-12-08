@@ -22,9 +22,7 @@ struct RadialProfileToQ1
 
     KOKKOS_INLINE_FUNCTION
     void operator()( const int id, const int x, const int y, const int r ) const
-    {
-        data_( id, x, y, r ) = radial_profile_( id, r );
-    }
+    { data_( id, x, y, r ) = radial_profile_( id, r ); }
 };
 
 // Subtracts laterally constant profile data from Grid4DDataScalar.
@@ -37,9 +35,7 @@ struct SubtractRadialProfile
 
     KOKKOS_INLINE_FUNCTION
     void operator()( const int id, const int x, const int y, const int r ) const
-    {
-        dst_( id, x, y, r ) = src_( id, x, y, r ) - profile_( id, r );
-    }
+    { dst_( id, x, y, r ) = src_( id, x, y, r ) - profile_( id, r ); }
 };
 
 /// Initial condition for Q1 temperature (conductive profile + spherical harmonic perturbation):
@@ -290,6 +286,35 @@ struct ViscosityFromTemperature
         const ScalarType depth = radius_max_ - coords_radii_( id, r );
 
         ScalarType eta_val = 0.0;
+
+#if 0
+        // TODO (WIP, disabled): plate-boundary weak zones, ported from TerraNeo — does not compile yet.
+        // Needs: parameters (enable flag, lithosphere thickness, distance to boundary, weakness factor)
+        // passed as members; the node position via grid::shell::coords(...) (requires the shell grid
+        // as a member); a device-usable plate-boundary oracle; and the weakening applied to eta_val
+        // *after* the switch below (it is currently computed before eta_val is set).
+        if ( TN.simulationParameters.viscosityWeakZones )
+        {
+            const real_t lithThickness = ( TN.simulationParameters.lithosphereThickness * 1000 ) /
+                                         ( TN.domainParameters.rSurface - TN.domainParameters.rCMB );
+
+            const real_t lithLim = ( TN.domainParameters.rMax - lithThickness );
+
+            if ( radius > lithLim ) // check that the point is in the lithosphere
+            {
+                vec3D coords{ x[0], x[1], x[2] };
+                bool  boundaries = oracle->isPointCloseToAPlateBoundary(
+                    coords,
+                    TN.simulationParameters.plateAge,
+                    TN.simulationParameters.distanceFromPlateBoundary,
+                    TN.domainParameters.rSurface );
+                if ( boundaries ) // check if the point is on the boundary
+                {
+                    retVal *= TN.simulationParameters.weaknessFactor;
+                }
+            }
+        }
+#endif
 
         switch ( law_ )
         {

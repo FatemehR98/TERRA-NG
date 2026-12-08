@@ -45,6 +45,7 @@
 #include "src/plates.hpp"
 #include "src/stokes_solver.hpp"
 #include "src/temperature_init.hpp"
+#include "src/topography_kernels.hpp"
 #include "src/utils/energy_coefficients.hpp"
 #include "util/bit_masking.hpp"
 #include "util/filesystem.hpp"
@@ -367,6 +368,11 @@ Result<> run( const Parameters& prm )
                 at_surface,
                 coords_scale_factor );
             out->add( at_surface ? radial_stress->sigma_rr_surface() : radial_stress->sigma_rr_cmb(), stress_scale );
+            // Tangential traction: τ_east = σ_rφ, τ_north = -σ_rθ, |τ| (≈ 0 for free slip).
+            out->add( at_surface ? radial_stress->tau_east_surface() : radial_stress->tau_east_cmb(), stress_scale );
+            out->add( at_surface ? radial_stress->tau_north_surface() : radial_stress->tau_north_cmb(), stress_scale );
+            out->add(
+                at_surface ? radial_stress->tau_magnitude_surface() : radial_stress->tau_magnitude_cmb(), stress_scale );
             out->set_pad_width( pad_width );
         }
     }
@@ -496,6 +502,24 @@ Result<> run( const Parameters& prm )
             prm.boundary_parameters.plate_parameters.interpolate_plates_in_time,
             plate_velocity_nondim_scale,
             *domains[velocity_level] );
+    }
+
+    // Topography kernel mode: one Stokes solve per forcing shell, no time stepping.
+    if ( prm.kernel_parameters.enabled )
+    {
+        compute_topography_kernels(
+            stokes,
+            Tdev,
+            plate_velocities,
+            rho_profile,
+            alpha_profile,
+            ( *domains[velocity_level] ),
+            coords_shell[velocity_level],
+            coords_radii[velocity_level],
+            boundary_mask_data[velocity_level],
+            ownership_mask_data[velocity_level],
+            prm );
+        return { Ok{} };
     }
 
     // ----- Initial Stokes solve -----

@@ -362,6 +362,10 @@ struct IOParameters
     bool        outfiles_overwrite = false;
     bool        output_pressure    = true;
 
+    // Radial stress sigma_rr on surface and CMB (consistent boundary flux), written to
+    // <xdmf_dir>_surface and <xdmf_dir>_cmb.
+    bool output_radial_stress = true;
+
     std::string xdmf_dir                = "xdmf";
     std::string radial_profiles_out_dir = "radial_profiles";
     std::string timer_trees_dir         = "timer_trees";
@@ -1028,6 +1032,11 @@ inline util::Result< std::variant< CLIHelp, Parameters > > parse_parameters( int
     add_option_with_default( app, "--outdir", parameters.io_parameters.outdir )->group( "I/O" );
     add_flag_with_default( app, "--outfiles-overwrite", parameters.io_parameters.outfiles_overwrite )->group( "I/O" );
     add_option_with_default( app, "--output-pressure", parameters.io_parameters.output_pressure )->group( "I/O" );
+    add_option_with_default( app, "--output-radial-stress", parameters.io_parameters.output_radial_stress )
+        ->group( "I/O" )
+        ->description(
+            "Write the radial stress sigma_rr on the surface and the CMB (consistent boundary flux method) to "
+            "<xdmf-dir>_surface and <xdmf-dir>_cmb." );
 
     // Checkpoint loading
     add_option_with_default( app, "--load-checkpoint", parameters.io_parameters.load_checkpoint )

@@ -393,4 +393,105 @@ inline void extract_cbf_boundary_layer(
         } );
 }
 
+/// @brief s_i = b_i / m_i on surface and CMB nodes (lumped mass "solve"), 0 elsewhere.
+inline void divide_by_lumped_boundary_mass(
+    grid::Grid4DDataScalar< ScalarType >&                           solution,
+    const grid::Grid4DDataScalar< ScalarType >&                     rhs,
+    const grid::Grid4DDataScalar< ScalarType >&                     lumped_mass,
+    const grid::Grid4DDataScalar< grid::shell::ShellBoundaryFlag >& boundary_mask )
+{
+    const int num_subdomains = static_cast< int >( rhs.extent( 0 ) );
+    const int nx             = static_cast< int >( rhs.extent( 1 ) );
+    const int nr             = static_cast< int >( rhs.extent( 3 ) );
+
+    Kokkos::parallel_for(
+        "cbf_divide_by_lumped_mass",
+        Kokkos::MDRangePolicy< Kokkos::Rank< 4 > >( { 0, 0, 0, 0 }, { num_subdomains, nx, nx, nr } ),
+        KOKKOS_LAMBDA( const int sd, const int x, const int y, const int r ) {
+            solution( sd, x, y, r ) = is_cbf_boundary_node( boundary_mask, sd, x, y, r, nr ) ?
+                                          rhs( sd, x, y, r ) / lumped_mass( sd, x, y, r ) :
+                                          ScalarType( 0 );
+        } );
+}
+
+/// @brief Nodal radial stress σ_rr = r̂ · σ · r̂ on the surface and the CMB via the consistent boundary flux
+///        (CBF) method (Zhong, Gurnis & Hulbert 1993).
+///
+/// Instead of differentiating the FE velocity at the boundary (which is only O(h) accurate and ignores the
+/// body force), the traction is recovered from the momentum residual of the discrete solution:
+///
+///   R_i = ( A u + B^T p - M b )_i = ∫_Γ (σ n) · φ_i dΓ     (boundary node i, outward normal n)
+///
+/// (see StokesContext::compute_momentum_residual()). Lumping the boundary mass matrix gives the nodal traction
+///
+///   t_i = R_i / m_i,   m_i = Σ_j M_ij = ∫_Γ φ_i dΓ,
+///
+/// and σ_rr,i = t_i · n_i. Since n = ±r̂ enters twice in n·σ·n, this is r̂·σ·r̂ on both boundaries
+/// (positive = tension, σ includes -p).
+///
+/// The lumped boundary mass depends on the geometry only and is assembled once on construction.
+/// Everything runs in the default execution space.
+///
+/// Results are stored per subdomain as (subdomain, x, y). Entries of subdomains that do not touch the
+/// respective boundary (radial subdomain decomposition) are zero.
+///
+/// The kernels live in free functions: CUDA does not allow extended (device) lambdas in constructors or in
+/// private member functions.
+class BoundaryRadialStressCBF
+{
+  public:
+    BoundaryRadialStressCBF(
+        const grid::shell::DistributedDomain&                           domain,
+        const grid::Grid3DDataVec< ScalarType, 3 >&                     coords_shell,
+        const grid::Grid2DDataScalar< ScalarType >&                     coords_radii,
+        const grid::Grid4DDataScalar< grid::shell::ShellBoundaryFlag >& boundary_mask )
+    : coords_shell_( coords_shell )
+    , boundary_mask_( boundary_mask )
+    {
+        const int num_subdomains = static_cast< int >( domain.subdomains().size() );
+        const int nx             = domain.domain_info().subdomain_num_nodes_per_side_laterally();
+        const int nr             = domain.domain_info().subdomain_num_nodes_radially();
+
+        rhs_         = grid::Grid4DDataScalar< ScalarType >( "cbf_rhs", num_subdomains, nx, nx, nr );
+        solution_    = grid::Grid4DDataScalar< ScalarType >( "cbf_solution", num_subdomains, nx, nx, nr );
+        lumped_mass_ = grid::Grid4DDataScalar< ScalarType >( "cbf_lumped_mass", num_subdomains, nx, nx, nr );
+
+        // Lumped mass = row sums of the consistent boundary mass matrix = M 1. solution_ serves as the vector of
+        // ones here. Contributions of neighbouring subdomains are summed with the additive communication.
+        Kokkos::deep_copy( solution_, ScalarType( 1 ) );
+        for ( const bool at_surface : { true, false } )
+            add_consistent_boundary_mass(
+                lumped_mass_, solution_, coords_shell, coords_radii, boundary_mask, at_surface, false );
+        Kokkos::fence();
+        communication::shell::send_recv( domain, lumped_mass_, communication::CommunicationReduction::SUM );
+
+        sigma_rr_surface_ = grid::Grid3DDataScalar< ScalarType >( "sigma_rr_surface", num_subdomains, nx, nx );
+        sigma_rr_cmb_     = grid::Grid3DDataScalar< ScalarType >( "sigma_rr_cmb", num_subdomains, nx, nx );
+    }
+
+    /// @brief Computes σ_rr on both boundaries from the momentum residual R (see class description).
+    void compute( const linalg::VectorW1Vec< ScalarType >& residual )
+    {
+        compute_cbf_rhs( rhs_, residual.grid_data(), coords_shell_, boundary_mask_ );
+        divide_by_lumped_boundary_mass( solution_, rhs_, lumped_mass_, boundary_mask_ );
+        extract_cbf_boundary_layer( sigma_rr_surface_, solution_, boundary_mask_, true );
+        extract_cbf_boundary_layer( sigma_rr_cmb_, solution_, boundary_mask_, false );
+        Kokkos::fence();
+    }
+
+    const grid::Grid3DDataScalar< ScalarType >& sigma_rr_surface() const { return sigma_rr_surface_; }
+    const grid::Grid3DDataScalar< ScalarType >& sigma_rr_cmb() const { return sigma_rr_cmb_; }
+
+  private:
+    grid::Grid3DDataVec< ScalarType, 3 >                     coords_shell_;
+    grid::Grid4DDataScalar< grid::shell::ShellBoundaryFlag > boundary_mask_;
+
+    grid::Grid4DDataScalar< ScalarType > rhs_;
+    grid::Grid4DDataScalar< ScalarType > solution_;
+    grid::Grid4DDataScalar< ScalarType > lumped_mass_;
+
+    grid::Grid3DDataScalar< ScalarType > sigma_rr_surface_;
+    grid::Grid3DDataScalar< ScalarType > sigma_rr_cmb_;
+};
+
 } // namespace terra::mantlecirculation

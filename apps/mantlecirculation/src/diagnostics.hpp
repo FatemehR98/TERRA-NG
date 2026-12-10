@@ -329,4 +329,68 @@ inline void add_consistent_boundary_mass(
         } );
 }
 
+/// @brief Right-hand side of the CBF system: b_i = R_i · n_i on surface and CMB nodes (0 elsewhere), with the
+///        outward normal n = ±r̂ (surface: +r̂, CMB: -r̂).
+///
+/// Since n enters twice in σ_rr = n · σ · n, the result of the CBF solve is r̂ · σ · r̂ on both boundaries.
+inline void compute_cbf_rhs(
+    grid::Grid4DDataScalar< ScalarType >&                           rhs,
+    const grid::Grid4DDataVec< ScalarType, 3 >&                     residual,
+    const grid::Grid3DDataVec< ScalarType, 3 >&                     coords_shell,
+    const grid::Grid4DDataScalar< grid::shell::ShellBoundaryFlag >& boundary_mask )
+{
+    const int num_subdomains = static_cast< int >( rhs.extent( 0 ) );
+    const int nx             = static_cast< int >( rhs.extent( 1 ) );
+    const int nr             = static_cast< int >( rhs.extent( 3 ) );
+
+    Kokkos::parallel_for(
+        "cbf_rhs",
+        Kokkos::MDRangePolicy< Kokkos::Rank< 4 > >( { 0, 0, 0, 0 }, { num_subdomains, nx, nx, nr } ),
+        KOKKOS_LAMBDA( const int sd, const int x, const int y, const int r ) {
+            if ( !is_cbf_boundary_node( boundary_mask, sd, x, y, r, nr ) )
+            {
+                rhs( sd, x, y, r ) = ScalarType( 0 );
+                return;
+            }
+
+            const ScalarType normal_sign = ( r == nr - 1 ) ? ScalarType( 1 ) : ScalarType( -1 );
+
+            dense::Vec< ScalarType, 3 > r_hat;
+            for ( int d = 0; d < 3; ++d )
+                r_hat( d ) = coords_shell( sd, x, y, d );
+            r_hat = r_hat.normalized();
+
+            ScalarType R_dot_r = 0;
+            for ( int d = 0; d < 3; ++d )
+                R_dot_r += residual( sd, x, y, r, d ) * r_hat( d );
+
+            rhs( sd, x, y, r ) = normal_sign * R_dot_r;
+        } );
+}
+
+/// @brief Copies the surface or CMB layer of a nodal field into a (subdomain, x, y) field. Entries of
+///        subdomains not on that boundary are set to 0.
+inline void extract_cbf_boundary_layer(
+    grid::Grid3DDataScalar< ScalarType >&                           dst,
+    const grid::Grid4DDataScalar< ScalarType >&                     src,
+    const grid::Grid4DDataScalar< grid::shell::ShellBoundaryFlag >& boundary_mask,
+    const bool                                                      at_surface )
+{
+    const int num_subdomains = static_cast< int >( src.extent( 0 ) );
+    const int nx             = static_cast< int >( src.extent( 1 ) );
+    const int nr             = static_cast< int >( src.extent( 3 ) );
+
+    const int  r_b = at_surface ? ( nr - 1 ) : 0;
+    const auto expected_flag =
+        at_surface ? grid::shell::ShellBoundaryFlag::SURFACE : grid::shell::ShellBoundaryFlag::CMB;
+
+    Kokkos::parallel_for(
+        "cbf_extract_boundary_layer",
+        Kokkos::MDRangePolicy< Kokkos::Rank< 3 > >( { 0, 0, 0 }, { num_subdomains, nx, nx } ),
+        KOKKOS_LAMBDA( const int sd, const int x, const int y ) {
+            dst( sd, x, y ) =
+                ( boundary_mask( sd, x, y, r_b ) == expected_flag ) ? src( sd, x, y, r_b ) : ScalarType( 0 );
+        } );
+}
+
 } // namespace terra::mantlecirculation

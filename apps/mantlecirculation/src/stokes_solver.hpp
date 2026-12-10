@@ -922,20 +922,7 @@ class StokesContext
 
         util::logroot << "Setting up Stokes rhs ..." << std::endl;
 
-        Kokkos::parallel_for(
-            "Stokes rhs interpolation",
-            grid::shell::local_domain_md_range_policy_nodes( *domains_[velocity_level_] ),
-            BuoyancyForceAssembly(
-                coords_shell_[velocity_level_],
-                coords_radii_[velocity_level_],
-                triangular_prec_tmp_.block_1().grid_data(),
-                T_for_buoyancy.grid_data(),
-                rho,
-                alpha,
-                prm_.physics_parameters.rayleigh_number,
-                1.0 ) );
-
-        linalg::apply( *M_, triangular_prec_tmp_.block_1(), stok_vecs_["f"].block_1() );
+        assemble_buoyancy_rhs( T_for_buoyancy, rho, alpha, stok_vecs_["f"].block_1() );
 
         // Strong enforcement of the velocity BCs on the RHS, applied per boundary.
         // NOTE: get_shell_boundary_flag( bcs_, FLAG ) only returns the FIRST boundary
@@ -1020,6 +1007,39 @@ class StokesContext
     }
 
   private:
+    /// Assembles the momentum right-hand side  f_u = M b  of the buoyancy force
+    ///
+    ///   b = Ra * alpha(r) * rho * T * r̂
+    ///
+    /// into `f_u`, WITHOUT any boundary-condition enforcement: the rows of boundary
+    /// nodes still hold the full  ∫ b · φ_i dΩ.  b is first interpolated node by node
+    /// (scratch: triangular_prec_tmp_.block_1(), idle outside of the solve) and then
+    /// multiplied with the velocity mass matrix M.
+    template < typename RhoFieldType >
+    void assemble_buoyancy_rhs(
+        const linalg::VectorW1Scalar< ScalarType >& T_for_buoyancy,
+        const RhoFieldType&                         rho,
+        const grid::Grid2DDataScalar< ScalarType >& alpha,
+        linalg::VectorW1Vec< ScalarType >&          f_u )
+    {
+        auto& b = triangular_prec_tmp_.block_1();
+
+        Kokkos::parallel_for(
+            "Stokes rhs interpolation",
+            grid::shell::local_domain_md_range_policy_nodes( *domains_[velocity_level_] ),
+            BuoyancyForceAssembly(
+                coords_shell_[velocity_level_],
+                coords_radii_[velocity_level_],
+                b.grid_data(),
+                T_for_buoyancy.grid_data(),
+                rho,
+                alpha,
+                prm_.physics_parameters.rayleigh_number,
+                1.0 ) );
+
+        linalg::apply( *M_, b, f_u );
+    }
+
     // Inputs stored BY VALUE so this context owns its dependencies and isn't
     // tied to the lifetime/identity of the mc.cpp locals.  Vectors-of-views
     // are cheap to copy (Kokkos::View handles are refcounted), and the BC

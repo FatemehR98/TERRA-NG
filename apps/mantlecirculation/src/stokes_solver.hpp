@@ -1006,6 +1006,40 @@ class StokesContext
         linalg::assign( stok_vecs_["u_prev"], stok_vecs_["u"] );
     }
 
+    /// Momentum residual of the current solution for the consistent boundary flux (CBF) method.
+    ///
+    ///   R = A u + B^T p - M b
+    ///
+    /// assembled with the NEUMANN operator, i.e. without any strong BC elimination, so that the rows of
+    /// boundary nodes are complete. By the weak form, the boundary rows then hold the consistent nodal
+    /// traction  R_i = ∫_Γ (σ n) · φ_i dΓ  with σ = 2η ε'(u) - p I and n the outward normal. Interior
+    /// rows are (up to the solver tolerance) zero.
+    ///
+    /// Must be called after solve() with the same buoyancy inputs. The result lives in the block
+    /// preconditioner's scratch vector (idle between solves) and is overwritten by the next solve().
+    template < typename RhoFieldType >
+    const linalg::VectorW1Vec< ScalarType >& compute_momentum_residual(
+        const linalg::VectorW1Scalar< ScalarType >& T_for_buoyancy,
+        const RhoFieldType&                         rho,
+        const grid::Grid2DDataScalar< ScalarType >& alpha )
+    {
+        util::Timer timer_residual( "stokes_momentum_residual" );
+
+        auto& tmp = triangular_prec_tmp_;
+        auto& f   = stok_vecs_["f"]; // rebuilt in every solve(), so usable as scratch here
+
+        // Same (unconstrained) buoyancy RHS as in solve(), before BC enforcement.
+        assemble_buoyancy_rhs( T_for_buoyancy, rho, alpha, f.block_1() );
+
+        // tmp = K_neumann (u, p), i.e. tmp.block_1() = A u + B^T p.
+        linalg::apply( *K_neumann_, stok_vecs_["u"], tmp );
+
+        // R = A u + B^T p - f
+        linalg::lincomb( tmp.block_1(), { 1.0, -1.0 }, { tmp.block_1(), f.block_1() } );
+
+        return tmp.block_1();
+    }
+
   private:
     /// Assembles the momentum right-hand side  f_u = M b  of the buoyancy force
     ///

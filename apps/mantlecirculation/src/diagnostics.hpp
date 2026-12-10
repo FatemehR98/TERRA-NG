@@ -9,11 +9,19 @@
 #include "grid/grid_types.hpp"
 #include "grid/shell/spherical_shell.hpp"
 #include "linalg/operator.hpp"
+#include "linalg/solvers/diagonal_solver.hpp"
+#include "linalg/solvers/pcg.hpp"
 #include "linalg/vector_w1.hpp"
 #include "linalg/vector_w1_iso_w2_w1.hpp"
 #include "mpi/mpi.hpp"
 #include "parameters.hpp"
 #include "util/logging.hpp"
+#include "util/table.hpp"
+
+#include <memory>
+#include <string>
+#include <variant>
+#include <vector>
 
 namespace terra::mantlecirculation {
 
@@ -416,27 +424,6 @@ inline void extract_cbf_boundary_layer(
         } );
 }
 
-/// @brief s_i = b_i / m_i on surface and CMB nodes (lumped mass "solve"), 0 elsewhere.
-inline void divide_by_lumped_boundary_mass(
-    grid::Grid4DDataScalar< ScalarType >&                           solution,
-    const grid::Grid4DDataScalar< ScalarType >&                     rhs,
-    const grid::Grid4DDataScalar< ScalarType >&                     lumped_mass,
-    const grid::Grid4DDataScalar< grid::shell::ShellBoundaryFlag >& boundary_mask )
-{
-    const int num_subdomains = static_cast< int >( rhs.extent( 0 ) );
-    const int nx             = static_cast< int >( rhs.extent( 1 ) );
-    const int nr             = static_cast< int >( rhs.extent( 3 ) );
-
-    Kokkos::parallel_for(
-        "cbf_divide_by_lumped_mass",
-        Kokkos::MDRangePolicy< Kokkos::Rank< 4 > >( { 0, 0, 0, 0 }, { num_subdomains, nx, nx, nr } ),
-        KOKKOS_LAMBDA( const int sd, const int x, const int y, const int r ) {
-            solution( sd, x, y, r ) = is_cbf_boundary_node( boundary_mask, sd, x, y, r, nr ) ?
-                                          rhs( sd, x, y, r ) / lumped_mass( sd, x, y, r ) :
-                                          ScalarType( 0 );
-        } );
-}
-
 /// @brief Consistent boundary mass operator of the CBF method, acting on W1 scalar vectors.
 ///
 ///   (A s)_i = Σ_j M_ij s_j    for nodes i on the surface or the CMB  (M_ij = ∫_Γ φ_i φ_j dΓ, Γ = surface ∪ CMB)
@@ -510,60 +497,93 @@ static_assert( linalg::OperatorLike< CBFBoundaryMassOperator > );
 ///
 ///   R_i = ( A u + B^T p - M b )_i = ∫_Γ (σ n) · φ_i dΓ     (boundary node i, outward normal n)
 ///
-/// (see StokesContext::compute_momentum_residual()). Lumping the boundary mass matrix gives the nodal traction
+/// (see StokesContext::compute_momentum_residual()). Writing σ_rr in the P1 boundary space and testing with φ_i
+/// gives the consistent boundary mass system
 ///
-///   t_i = R_i / m_i,   m_i = Σ_j M_ij = ∫_Γ φ_i dΓ,
+///   Σ_j M_ij σ_rr,j = R_i · n_i,     M_ij = ∫_Γ φ_i φ_j dΓ,
 ///
-/// and σ_rr,i = t_i · n_i. Since n = ±r̂ enters twice in n·σ·n, this is r̂·σ·r̂ on both boundaries
-/// (positive = tension, σ includes -p).
+/// i.e. the L2 projection of the traction onto the boundary FE space. (Lumping M, σ_rr,i = R_i · n_i / m_i,
+/// is a cheaper approximation of it.) The system is solved with Jacobi-preconditioned CG
+/// (CBFBoundaryMassOperator). For P1 mass matrices the Jacobi preconditioned condition number is bounded
+/// independently of the mesh size, so CG needs only a few tens of iterations at any resolution. Since n = ±r̂
+/// enters twice in n·σ·n, the result is r̂·σ·r̂ on both boundaries (positive = tension, σ includes -p).
 ///
-/// The lumped boundary mass depends on the geometry only and is assembled once on construction.
-/// Everything runs in the default execution space.
+/// The operator diagonal depends on the geometry only and is assembled once on construction. compute() is
+/// meant to be called only on output steps. Everything runs in the default execution space.
 ///
 /// Results are stored per subdomain as (subdomain, x, y). Entries of subdomains that do not touch the
 /// respective boundary (radial subdomain decomposition) are zero.
 ///
 /// The kernels live in free functions: CUDA does not allow extended (device) lambdas in constructors or in
 /// private member functions.
+///
+/// Not copyable or movable: the CG preconditioner references the member diag_.
 class BoundaryRadialStressCBF
 {
   public:
+    using MassOperator   = CBFBoundaryMassOperator;
+    using Preconditioner = linalg::solvers::DiagonalSolver< MassOperator >;
+    using Solver         = linalg::solvers::PCG< MassOperator, Preconditioner >;
+
     BoundaryRadialStressCBF(
         const grid::shell::DistributedDomain&                           domain,
         const grid::Grid3DDataVec< ScalarType, 3 >&                     coords_shell,
         const grid::Grid2DDataScalar< ScalarType >&                     coords_radii,
-        const grid::Grid4DDataScalar< grid::shell::ShellBoundaryFlag >& boundary_mask )
+        const grid::Grid4DDataScalar< grid::shell::ShellBoundaryFlag >& boundary_mask,
+        const grid::Grid4DDataScalar< grid::NodeOwnershipFlag >&        ownership_mask,
+        const int                                                       max_iterations     = 200,
+        const double                                                    relative_tolerance = 1e-10 )
     : coords_shell_( coords_shell )
     , boundary_mask_( boundary_mask )
+    , mass_( domain, coords_shell, coords_radii, boundary_mask )
+    , rhs_( "cbf_rhs", domain, ownership_mask )
+    , solution_( "cbf_solution", domain, ownership_mask )
+    , diag_( "cbf_inv_diag", domain, ownership_mask )
+    , cg_statistics_( std::make_shared< util::Table >() )
+    , max_iterations_( max_iterations )
+    , relative_tolerance_( relative_tolerance )
     {
         const int num_subdomains = static_cast< int >( domain.subdomains().size() );
         const int nx             = domain.domain_info().subdomain_num_nodes_per_side_laterally();
-        const int nr             = domain.domain_info().subdomain_num_nodes_radially();
 
-        rhs_         = grid::Grid4DDataScalar< ScalarType >( "cbf_rhs", num_subdomains, nx, nx, nr );
-        solution_    = grid::Grid4DDataScalar< ScalarType >( "cbf_solution", num_subdomains, nx, nx, nr );
-        lumped_mass_ = grid::Grid4DDataScalar< ScalarType >( "cbf_lumped_mass", num_subdomains, nx, nx, nr );
+        // Jacobi preconditioner. DiagonalSolver inverts diag_ in place on construction (and keeps a reference),
+        // so it is constructed once here; copies of it (in the per-solve PCG objects) do not invert again.
+        mass_.diagonal( diag_ );
+        preconditioner_ = std::make_unique< Preconditioner >( diag_ );
 
-        // Lumped mass = row sums of the consistent boundary mass matrix = M 1. solution_ serves as the vector of
-        // ones here. Contributions of neighbouring subdomains are summed with the additive communication.
-        Kokkos::deep_copy( solution_, ScalarType( 1 ) );
-        for ( const bool at_surface : { true, false } )
-            add_consistent_boundary_mass(
-                lumped_mass_, solution_, coords_shell, coords_radii, boundary_mask, at_surface, false );
-        Kokkos::fence();
-        communication::shell::send_recv( domain, lumped_mass_, communication::CommunicationReduction::SUM );
+        for ( int i = 0; i < 4; ++i )
+            cg_tmps_.emplace_back( "cbf_cg_tmp_" + std::to_string( i ), domain, ownership_mask );
 
         sigma_rr_surface_ = grid::Grid3DDataScalar< ScalarType >( "sigma_rr_surface", num_subdomains, nx, nx );
         sigma_rr_cmb_     = grid::Grid3DDataScalar< ScalarType >( "sigma_rr_cmb", num_subdomains, nx, nx );
     }
 
+    BoundaryRadialStressCBF( const BoundaryRadialStressCBF& )            = delete;
+    BoundaryRadialStressCBF& operator=( const BoundaryRadialStressCBF& ) = delete;
+    BoundaryRadialStressCBF( BoundaryRadialStressCBF&& )                 = delete;
+    BoundaryRadialStressCBF& operator=( BoundaryRadialStressCBF&& )      = delete;
+
     /// @brief Computes σ_rr on both boundaries from the momentum residual R (see class description).
     void compute( const linalg::VectorW1Vec< ScalarType >& residual )
     {
-        compute_cbf_rhs( rhs_, residual.grid_data(), coords_shell_, boundary_mask_ );
-        divide_by_lumped_boundary_mass( solution_, rhs_, lumped_mass_, boundary_mask_ );
-        extract_cbf_boundary_layer( sigma_rr_surface_, solution_, boundary_mask_, true );
-        extract_cbf_boundary_layer( sigma_rr_cmb_, solution_, boundary_mask_, false );
+        compute_cbf_rhs( rhs_.grid_data(), residual.grid_data(), coords_shell_, boundary_mask_ );
+        Kokkos::fence();
+
+        Solver solver(
+            linalg::solvers::IterativeSolverParameters{ max_iterations_, relative_tolerance_, 1e-30 },
+            cg_statistics_,
+            cg_tmps_,
+            *preconditioner_ );
+        solver.set_tag( "cbf_boundary_mass_cg" );
+
+        linalg::assign( solution_, ScalarType( 0 ) );
+        cg_statistics_->clear();
+        linalg::solvers::solve( solver, mass_, solution_, rhs_ );
+
+        log_cg_convergence();
+
+        extract_cbf_boundary_layer( sigma_rr_surface_, solution_.grid_data(), boundary_mask_, true );
+        extract_cbf_boundary_layer( sigma_rr_cmb_, solution_.grid_data(), boundary_mask_, false );
         Kokkos::fence();
     }
 
@@ -571,12 +591,40 @@ class BoundaryRadialStressCBF
     const grid::Grid3DDataScalar< ScalarType >& sigma_rr_cmb() const { return sigma_rr_cmb_; }
 
   private:
+    void log_cg_convergence() const
+    {
+        const auto& rows = cg_statistics_->rows();
+        if ( rows.empty() )
+            return;
+
+        const auto& last = rows.back();
+        const auto  it   = last.find( "iteration" );
+        const auto  rr   = last.find( "relative_residual" );
+        if ( it == last.end() || rr == last.end() )
+            return;
+
+        const int*    iterations = std::get_if< int >( &it->second );
+        const double* rel_res    = std::get_if< double >( &rr->second );
+        util::logroot << "CBF consistent boundary mass CG: " << ( iterations ? *iterations : -1 )
+                      << " iterations, relative residual " << ( rel_res ? *rel_res : -1.0 ) << std::endl;
+        if ( iterations && *iterations >= max_iterations_ )
+            util::logroot << "WARNING: CBF boundary mass CG reached the maximum number of iterations ("
+                          << max_iterations_ << ")." << std::endl;
+    }
+
     grid::Grid3DDataVec< ScalarType, 3 >                     coords_shell_;
     grid::Grid4DDataScalar< grid::shell::ShellBoundaryFlag > boundary_mask_;
 
-    grid::Grid4DDataScalar< ScalarType > rhs_;
-    grid::Grid4DDataScalar< ScalarType > solution_;
-    grid::Grid4DDataScalar< ScalarType > lumped_mass_;
+    MassOperator                         mass_;
+    linalg::VectorW1Scalar< ScalarType > rhs_;
+    linalg::VectorW1Scalar< ScalarType > solution_;
+    linalg::VectorW1Scalar< ScalarType > diag_;
+
+    std::shared_ptr< util::Table >                      cg_statistics_;
+    std::vector< linalg::VectorW1Scalar< ScalarType > > cg_tmps_;
+    std::unique_ptr< Preconditioner >                   preconditioner_;
+    int                                                 max_iterations_;
+    double                                              relative_tolerance_;
 
     grid::Grid3DDataScalar< ScalarType > sigma_rr_surface_;
     grid::Grid3DDataScalar< ScalarType > sigma_rr_cmb_;

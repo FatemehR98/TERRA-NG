@@ -2,6 +2,7 @@
 
 #include <Kokkos_Core.hpp>
 
+#include "communication/shell/communication.hpp"
 #include "fe/wedge/integrands.hpp"
 #include "fe/wedge/kernel_helpers.hpp"
 #include "grid/grid_types.hpp"
@@ -245,6 +246,86 @@ inline ScalarType compute_v_rms(
     MPI_Allreduce( MPI_IN_PLACE, &sum_dV, 1, mpi::mpi_datatype< ScalarType >(), MPI_SUM, MPI_COMM_WORLD );
 
     return ( sum_dV > ScalarType( 0 ) ) ? Kokkos::sqrt( sum_u2_dV / sum_dV ) : ScalarType( 0 );
+}
+
+/// @brief Returns true if node (sd, x, y, r) lies on the surface or the CMB.
+///
+/// Only the outermost radial layer of a subdomain can be on the surface, only the innermost one on the CMB, so
+/// nodes on interfaces between radial subdomains are not counted as boundary nodes.
+KOKKOS_INLINE_FUNCTION bool is_cbf_boundary_node(
+    const grid::Grid4DDataScalar< grid::shell::ShellBoundaryFlag >& boundary_mask,
+    const int                                                       sd,
+    const int                                                       x,
+    const int                                                       y,
+    const int                                                       r,
+    const int                                                       nr )
+{
+    return ( r == nr - 1 && boundary_mask( sd, x, y, r ) == grid::shell::ShellBoundaryFlag::SURFACE ) ||
+           ( r == 0 && boundary_mask( sd, x, y, r ) == grid::shell::ShellBoundaryFlag::CMB );
+}
+
+/// @brief Adds the consistent boundary mass matrix  M_ij = ∫_Γ φ_i φ_j dΓ  of the surface or CMB applied to `src`
+///        (or, with `diagonal_only`, the diagonal of M) to the boundary layer of `dst`.
+///
+/// The boundary faces of the wedge mesh are flat triangles at a fixed radius, so the P1 element matrix is exact:
+/// M_tri = |tri| / 12 * [[2, 1, 1], [1, 2, 1], [1, 1, 2]]. Its row sums are |tri| / 3, so applying it to a
+/// vector of ones gives the lumped boundary mass m_i = ∫_Γ φ_i dΓ. Only the local contributions are added;
+/// nodes on subdomain interfaces must afterwards be summed with an additive communication.
+inline void add_consistent_boundary_mass(
+    grid::Grid4DDataScalar< ScalarType >&                           dst,
+    const grid::Grid4DDataScalar< ScalarType >&                     src,
+    const grid::Grid3DDataVec< ScalarType, 3 >&                     coords_shell,
+    const grid::Grid2DDataScalar< ScalarType >&                     coords_radii,
+    const grid::Grid4DDataScalar< grid::shell::ShellBoundaryFlag >& boundary_mask,
+    const bool                                                      at_surface,
+    const bool                                                      diagonal_only )
+{
+    const int num_subdomains = static_cast< int >( dst.extent( 0 ) );
+    const int nx             = static_cast< int >( dst.extent( 1 ) );
+    const int nr             = static_cast< int >( dst.extent( 3 ) );
+
+    const int  r_b = at_surface ? ( nr - 1 ) : 0;
+    const auto expected_flag =
+        at_surface ? grid::shell::ShellBoundaryFlag::SURFACE : grid::shell::ShellBoundaryFlag::CMB;
+
+    Kokkos::parallel_for(
+        "cbf_consistent_boundary_mass",
+        Kokkos::MDRangePolicy< Kokkos::Rank< 3 > >( { 0, 0, 0 }, { num_subdomains, nx - 1, nx - 1 } ),
+        KOKKOS_LAMBDA( const int sd, const int xc, const int yc ) {
+            if ( boundary_mask( sd, xc, yc, r_b ) != expected_flag )
+                return;
+
+            // Boundary triangles of the two wedges of this hex cell (same node order as
+            // fe::wedge::extract_local_wedge_scalar_coefficients()).
+            const int tri_x[2][3] = { { xc, xc + 1, xc }, { xc + 1, xc, xc + 1 } };
+            const int tri_y[2][3] = { { yc, yc, yc + 1 }, { yc + 1, yc + 1, yc } };
+
+            for ( int w = 0; w < 2; ++w )
+            {
+                const auto p0 = grid::shell::coords( sd, tri_x[w][0], tri_y[w][0], r_b, coords_shell, coords_radii );
+                const auto p1 = grid::shell::coords( sd, tri_x[w][1], tri_y[w][1], r_b, coords_shell, coords_radii );
+                const auto p2 = grid::shell::coords( sd, tri_x[w][2], tri_y[w][2], r_b, coords_shell, coords_radii );
+
+                // |tri| / 12  (|tri| = |(p1 - p0) x (p2 - p0)| / 2)
+                const ScalarType area_12 = ( p1 - p0 ).cross( p2 - p0 ).norm() / ScalarType( 24 );
+
+                if ( diagonal_only )
+                {
+                    for ( int i = 0; i < 3; ++i )
+                        Kokkos::atomic_add( &dst( sd, tri_x[w][i], tri_y[w][i], r_b ), ScalarType( 2 ) * area_12 );
+                    continue;
+                }
+
+                ScalarType s[3];
+                for ( int j = 0; j < 3; ++j )
+                    s[j] = src( sd, tri_x[w][j], tri_y[w][j], r_b );
+                const ScalarType s_sum = s[0] + s[1] + s[2];
+
+                // (M_tri s)_i = |tri| / 12 * ( s_i + Σ_j s_j )
+                for ( int i = 0; i < 3; ++i )
+                    Kokkos::atomic_add( &dst( sd, tri_x[w][i], tri_y[w][i], r_b ), area_12 * ( s[i] + s_sum ) );
+            }
+        } );
 }
 
 } // namespace terra::mantlecirculation

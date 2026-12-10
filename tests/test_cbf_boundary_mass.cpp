@@ -7,6 +7,7 @@
 ///     error drops by ~4 per refinement level.
 ///  2. M is symmetric: x^T (M y) = y^T (M x) for two smooth fields x, y.
 ///  3. The diagonal (diagonal_only = true) sums to exactly |Γ_h| / 2 (each triangle contributes 3 * 2|T|/12).
+///  4. CBFBoundaryMassOperator applies M on surface and CMB nodes and the identity on all other nodes.
 ///
 /// The domain is split into several radial and lateral subdomains, so that the additive halo exchange and the
 /// handling of radial subdomain interfaces are exercised as well.
@@ -36,6 +37,7 @@ struct Result
     ScalarType area_exact;
     ScalarType symmetry_error;
     ScalarType diagonal_error;
+    ScalarType operator_error;
 };
 
 /// dst = M src on the selected boundary (0 elsewhere), including the additive halo exchange.
@@ -55,6 +57,38 @@ void apply_boundary_mass(
         dst_data, src.grid_data(), coords_shell, coords_radii, boundary_mask, at_surface, diagonal_only );
     Kokkos::fence();
     communication::shell::send_recv( domain, dst_data, communication::CommunicationReduction::SUM );
+}
+
+/// max_i | (A x)_i - expected_i |, expected = (M_surface + M_cmb) x on boundary nodes and x elsewhere (all ranks).
+ScalarType operator_error(
+    const VectorW1Scalar< ScalarType >&                       Ax,
+    const VectorW1Scalar< ScalarType >&                       Mx,
+    const VectorW1Scalar< ScalarType >&                       x,
+    const Grid4DDataScalar< grid::shell::ShellBoundaryFlag >& boundary_mask )
+{
+    const auto Ax_d = Ax.grid_data();
+    const auto Mx_d = Mx.grid_data();
+    const auto x_d  = x.grid_data();
+    const int  nr   = static_cast< int >( x_d.extent( 3 ) );
+
+    ScalarType err = 0;
+    Kokkos::parallel_reduce(
+        "operator_error",
+        Kokkos::MDRangePolicy< Kokkos::Rank< 4 > >(
+            { 0, 0, 0, 0 },
+            { static_cast< int >( x_d.extent( 0 ) ),
+              static_cast< int >( x_d.extent( 1 ) ),
+              static_cast< int >( x_d.extent( 2 ) ),
+              nr } ),
+        KOKKOS_LAMBDA( const int sd, const int i, const int j, const int r, ScalarType& e ) {
+            const ScalarType expected = mantlecirculation::is_cbf_boundary_node( boundary_mask, sd, i, j, r, nr ) ?
+                                            Mx_d( sd, i, j, r ) :
+                                            x_d( sd, i, j, r );
+            e = Kokkos::max( e, Kokkos::abs( Ax_d( sd, i, j, r ) - expected ) );
+        },
+        Kokkos::Max< ScalarType >( err ) );
+    MPI_Allreduce( MPI_IN_PLACE, &err, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+    return err;
 }
 
 /// Fills `v` with a smooth function of the node coordinates (same value on all copies of a node).
@@ -121,11 +155,26 @@ Result test( const int level, const bool at_surface )
     const ScalarType xMy = linalg::dot( x, My );
     const ScalarType yMx = linalg::dot( y, Mx );
 
+    // 4. CBF operator: M on both boundaries, identity elsewhere. Mx := (M_surface + M_cmb) x.
+    {
+        auto Mx_data = Mx.grid_data();
+        Kokkos::deep_copy( Mx_data, ScalarType( 0 ) );
+        for ( const bool s : { true, false } )
+            mantlecirculation::add_consistent_boundary_mass(
+                Mx_data, x.grid_data(), coords_shell, coords_radii, boundary_mask, s, false );
+        Kokkos::fence();
+        communication::shell::send_recv( domain, Mx_data, communication::CommunicationReduction::SUM );
+    }
+    mantlecirculation::CBFBoundaryMassOperator A( domain, coords_shell, coords_radii, boundary_mask );
+    linalg::apply( A, x, My );
+    const ScalarType op_error = operator_error( My, Mx, x, boundary_mask ) / linalg::norm_inf( x );
+
     return Result{
         .area           = area,
         .area_exact     = 4.0 * Kokkos::numbers::pi * r_boundary * r_boundary,
         .symmetry_error = std::abs( xMy - yMx ) / std::abs( xMy ),
-        .diagonal_error = std::abs( diagonal_sum - 0.5 * area ) / area };
+        .diagonal_error = std::abs( diagonal_sum - 0.5 * area ) / area,
+        .operator_error = op_error };
 }
 
 int main( int argc, char** argv )
@@ -144,11 +193,12 @@ int main( int argc, char** argv )
             std::cout << ( at_surface ? "surface" : "CMB    " ) << " level " << level << ": area " << res.area
                       << " (exact " << res.area_exact << "), error " << error << ", error ratio " << order
                       << ", symmetry error " << res.symmetry_error << ", diagonal error " << res.diagonal_error
-                      << std::endl;
+                      << ", operator error " << res.operator_error << std::endl;
 
-            if ( res.symmetry_error > 1e-12 || res.diagonal_error > 1e-12 )
+            if ( res.symmetry_error > 1e-12 || res.diagonal_error > 1e-12 || res.operator_error > 1e-12 )
             {
-                std::cout << "FAILED: boundary mass matrix not symmetric or wrong diagonal." << std::endl;
+                std::cout << "FAILED: boundary mass matrix not symmetric, wrong diagonal or wrong CBF operator."
+                          << std::endl;
                 return EXIT_FAILURE;
             }
             if ( level > 2 && order < 3.2 )

@@ -8,6 +8,8 @@
 #include "fe/wedge/quadrature/quadrature.hpp"
 #include "grid/grid_types.hpp"
 #include "grid/shell/spherical_shell.hpp"
+#include "linalg/operator.hpp"
+#include "linalg/vector_w1.hpp"
 #include "linalg/vector_w1_iso_w2_w1.hpp"
 #include "mpi/mpi.hpp"
 #include "parameters.hpp"
@@ -329,6 +331,27 @@ inline void add_consistent_boundary_mass(
         } );
 }
 
+/// @brief dst_i = src_i (or 1 with `diagonal_only`) for all nodes that are not on the surface or the CMB
+///        (identity rows of the CBF operator).
+inline void set_cbf_identity_rows(
+    grid::Grid4DDataScalar< ScalarType >&                           dst,
+    const grid::Grid4DDataScalar< ScalarType >&                     src,
+    const grid::Grid4DDataScalar< grid::shell::ShellBoundaryFlag >& boundary_mask,
+    const bool                                                      diagonal_only )
+{
+    const int num_subdomains = static_cast< int >( dst.extent( 0 ) );
+    const int nx             = static_cast< int >( dst.extent( 1 ) );
+    const int nr             = static_cast< int >( dst.extent( 3 ) );
+
+    Kokkos::parallel_for(
+        "cbf_identity_rows",
+        Kokkos::MDRangePolicy< Kokkos::Rank< 4 > >( { 0, 0, 0, 0 }, { num_subdomains, nx, nx, nr } ),
+        KOKKOS_LAMBDA( const int sd, const int x, const int y, const int r ) {
+            if ( !is_cbf_boundary_node( boundary_mask, sd, x, y, r, nr ) )
+                dst( sd, x, y, r ) = diagonal_only ? ScalarType( 1 ) : src( sd, x, y, r );
+        } );
+}
+
 /// @brief Right-hand side of the CBF system: b_i = R_i · n_i on surface and CMB nodes (0 elsewhere), with the
 ///        outward normal n = ±r̂ (surface: +r̂, CMB: -r̂).
 ///
@@ -413,6 +436,71 @@ inline void divide_by_lumped_boundary_mass(
                                           ScalarType( 0 );
         } );
 }
+
+/// @brief Consistent boundary mass operator of the CBF method, acting on W1 scalar vectors.
+///
+///   (A s)_i = Σ_j M_ij s_j    for nodes i on the surface or the CMB  (M_ij = ∫_Γ φ_i φ_j dΓ, Γ = surface ∪ CMB)
+///   (A s)_i = s_i             for all other nodes
+///
+/// Surface and CMB do not share nodes, so A is block diagonal and SPD, and one CG solve handles both boundaries.
+/// The identity rows decouple the interior (which then simply stays zero), so standard W1 vectors and the
+/// library PCG can be used. Unlike fe::wedge::operators::shell::BoundaryMass this also works with radial
+/// subdomain decomposition.
+class CBFBoundaryMassOperator
+{
+  public:
+    using ScalarType    = mantlecirculation::ScalarType;
+    using SrcVectorType = linalg::VectorW1Scalar< ScalarType >;
+    using DstVectorType = linalg::VectorW1Scalar< ScalarType >;
+
+    CBFBoundaryMassOperator(
+        const grid::shell::DistributedDomain&                           domain,
+        const grid::Grid3DDataVec< ScalarType, 3 >&                     coords_shell,
+        const grid::Grid2DDataScalar< ScalarType >&                     coords_radii,
+        const grid::Grid4DDataScalar< grid::shell::ShellBoundaryFlag >& boundary_mask )
+    : domain_( domain )
+    , coords_shell_( coords_shell )
+    , coords_radii_( coords_radii )
+    , boundary_mask_( boundary_mask )
+    , send_buffers_( domain )
+    , recv_buffers_( domain )
+    {}
+
+    void apply_impl( const SrcVectorType& src, DstVectorType& dst ) { apply_or_diagonal( src, dst, false ); }
+
+    /// @brief Writes the diagonal of the operator into `diag` (for Jacobi preconditioning).
+    void diagonal( DstVectorType& diag ) { apply_or_diagonal( diag, diag, true ); }
+
+  private:
+    void apply_or_diagonal( const SrcVectorType& src, DstVectorType& dst, const bool diagonal_only )
+    {
+        auto dst_data = dst.grid_data();
+
+        // With diagonal_only, src is not read, so src may alias dst.
+        Kokkos::deep_copy( dst_data, ScalarType( 0 ) );
+        for ( const bool at_surface : { true, false } )
+            add_consistent_boundary_mass(
+                dst_data, src.grid_data(), coords_shell_, coords_radii_, boundary_mask_, at_surface, diagonal_only );
+        Kokkos::fence();
+
+        communication::shell::send_recv(
+            domain_, dst_data, send_buffers_, recv_buffers_, communication::CommunicationReduction::SUM );
+
+        // After the additive communication, so that the identity rows are not summed over subdomain copies.
+        set_cbf_identity_rows( dst_data, src.grid_data(), boundary_mask_, diagonal_only );
+        Kokkos::fence();
+    }
+
+    grid::shell::DistributedDomain                           domain_;
+    grid::Grid3DDataVec< ScalarType, 3 >                     coords_shell_;
+    grid::Grid2DDataScalar< ScalarType >                     coords_radii_;
+    grid::Grid4DDataScalar< grid::shell::ShellBoundaryFlag > boundary_mask_;
+
+    communication::shell::SubdomainNeighborhoodSendRecvBuffer< ScalarType > send_buffers_;
+    communication::shell::SubdomainNeighborhoodSendRecvBuffer< ScalarType > recv_buffers_;
+};
+
+static_assert( linalg::OperatorLike< CBFBoundaryMassOperator > );
 
 /// @brief Nodal radial stress σ_rr = r̂ · σ · r̂ on the surface and the CMB via the consistent boundary flux
 ///        (CBF) method (Zhong, Gurnis & Hulbert 1993).

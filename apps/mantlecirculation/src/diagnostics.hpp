@@ -18,6 +18,9 @@
 #include "util/logging.hpp"
 #include "util/table.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <memory>
 #include <string>
 #include <variant>
@@ -339,6 +342,31 @@ inline void add_consistent_boundary_mass(
         } );
 }
 
+/// @brief Same as extract_cbf_boundary_layer(), but into component `component` of a (subdomain, x, y, 3) field.
+inline void extract_cbf_boundary_layer_component(
+    grid::Grid3DDataVec< ScalarType, 3 >&                           dst,
+    const int                                                       component,
+    const grid::Grid4DDataScalar< ScalarType >&                     src,
+    const grid::Grid4DDataScalar< grid::shell::ShellBoundaryFlag >& boundary_mask,
+    const bool                                                      at_surface )
+{
+    const int num_subdomains = static_cast< int >( src.extent( 0 ) );
+    const int nx             = static_cast< int >( src.extent( 1 ) );
+    const int nr             = static_cast< int >( src.extent( 3 ) );
+
+    const int  r_b = at_surface ? ( nr - 1 ) : 0;
+    const auto expected_flag =
+        at_surface ? grid::shell::ShellBoundaryFlag::SURFACE : grid::shell::ShellBoundaryFlag::CMB;
+
+    Kokkos::parallel_for(
+        "cbf_extract_boundary_layer_component",
+        Kokkos::MDRangePolicy< Kokkos::Rank< 3 > >( { 0, 0, 0 }, { num_subdomains, nx, nx } ),
+        KOKKOS_LAMBDA( const int sd, const int x, const int y ) {
+            dst( sd, x, y, component ) =
+                ( boundary_mask( sd, x, y, r_b ) == expected_flag ) ? src( sd, x, y, r_b ) : ScalarType( 0 );
+        } );
+}
+
 /// @brief dst_i = src_i (or 1 with `diagonal_only`) for all nodes that are not on the surface or the CMB
 ///        (identity rows of the CBF operator).
 inline void set_cbf_identity_rows(
@@ -360,15 +388,21 @@ inline void set_cbf_identity_rows(
         } );
 }
 
-/// @brief Right-hand side of the CBF system: b_i = R_i · n_i on surface and CMB nodes (0 elsewhere), with the
-///        outward normal n = ±r̂ (surface: +r̂, CMB: -r̂).
+/// @brief Right-hand side of the CBF system on surface and CMB nodes (0 elsewhere), with the outward normal
+///        n = ±r̂ (surface: +r̂, CMB: -r̂):
 ///
-/// Since n enters twice in σ_rr = n · σ · n, the result of the CBF solve is r̂ · σ · r̂ on both boundaries.
+///   component = -1:      b_i = R_i · n_i                                   (-> σ_rr = r̂·σ·r̂)
+///   component = 0, 1, 2: b_i = ±( R_i - (R_i · r̂_i) r̂_i )_component        (-> τ = σ·r̂ - σ_rr r̂)
+///
+/// The sign ± = r̂ · n makes both results independent of the orientation of n. R is projected onto the tangent
+/// plane node by node *before* the mass solve, so a residual without tangential part (free slip) gives exactly
+/// τ = 0 up to the solver tolerances.
 inline void compute_cbf_rhs(
     grid::Grid4DDataScalar< ScalarType >&                           rhs,
     const grid::Grid4DDataVec< ScalarType, 3 >&                     residual,
     const grid::Grid3DDataVec< ScalarType, 3 >&                     coords_shell,
-    const grid::Grid4DDataScalar< grid::shell::ShellBoundaryFlag >& boundary_mask )
+    const grid::Grid4DDataScalar< grid::shell::ShellBoundaryFlag >& boundary_mask,
+    const int                                                       component = -1 )
 {
     const int num_subdomains = static_cast< int >( rhs.extent( 0 ) );
     const int nx             = static_cast< int >( rhs.extent( 1 ) );
@@ -395,7 +429,11 @@ inline void compute_cbf_rhs(
             for ( int d = 0; d < 3; ++d )
                 R_dot_r += residual( sd, x, y, r, d ) * r_hat( d );
 
-            rhs( sd, x, y, r ) = normal_sign * R_dot_r;
+            if ( component < 0 )
+                rhs( sd, x, y, r ) = normal_sign * R_dot_r;
+            else
+                rhs( sd, x, y, r ) =
+                    normal_sign * ( residual( sd, x, y, r, component ) - R_dot_r * r_hat( component ) );
         } );
 }
 
@@ -489,24 +527,28 @@ class CBFBoundaryMassOperator
 
 static_assert( linalg::OperatorLike< CBFBoundaryMassOperator > );
 
-/// @brief Nodal radial stress σ_rr = r̂ · σ · r̂ on the surface and the CMB via the consistent boundary flux
-///        (CBF) method (Zhong, Gurnis & Hulbert 1993).
+/// @brief Nodal boundary stresses on the surface and the CMB via the consistent boundary flux (CBF) method
+///        (Zhong, Gurnis & Hulbert 1993): the radial stress σ_rr = r̂ · σ · r̂ and the tangential (shear)
+///        traction τ = σ · r̂ - σ_rr r̂ (cartesian components).
 ///
 /// Instead of differentiating the FE velocity at the boundary (which is only O(h) accurate and ignores the
 /// body force), the traction is recovered from the momentum residual of the discrete solution:
 ///
 ///   R_i = ( A u + B^T p - M b )_i = ∫_Γ (σ n) · φ_i dΓ     (boundary node i, outward normal n)
 ///
-/// (see StokesContext::compute_momentum_residual()). Writing σ_rr in the P1 boundary space and testing with φ_i
-/// gives the consistent boundary mass system
+/// (see StokesContext::compute_momentum_residual()). Writing the stresses in the P1 boundary space and testing
+/// with φ_i gives consistent boundary mass systems with the same matrix M_ij = ∫_Γ φ_i φ_j dΓ:
 ///
-///   Σ_j M_ij σ_rr,j = R_i · n_i,     M_ij = ∫_Γ φ_i φ_j dΓ,
+///   Σ_j M_ij σ_rr,j = R_i · n_i
+///   Σ_j M_ij τ_j,d  = ±( R_i - (R_i · r̂_i) r̂_i )_d,   d = x, y, z   (see compute_cbf_rhs())
 ///
-/// i.e. the L2 projection of the traction onto the boundary FE space. (Lumping M, σ_rr,i = R_i · n_i / m_i,
-/// is a cheaper approximation of it.) The system is solved with Jacobi-preconditioned CG
+/// i.e. L2 projections of the traction onto the boundary FE space. (Lumping M, σ_rr,i = R_i · n_i / m_i, is a
+/// cheaper approximation of it.) That makes four solves per call, each with Jacobi-preconditioned CG
 /// (CBFBoundaryMassOperator). For P1 mass matrices the Jacobi preconditioned condition number is bounded
-/// independently of the mesh size, so CG needs only a few tens of iterations at any resolution. Since n = ±r̂
-/// enters twice in n·σ·n, the result is r̂·σ·r̂ on both boundaries (positive = tension, σ includes -p).
+/// independently of the mesh size, so CG needs only a few tens of iterations at any resolution. All four solves
+/// stop at the same absolute tolerance, relative_tolerance * ||rhs of the σ_rr solve||, so τ is accurate
+/// relative to the stress scale; a τ below that level (free slip) comes out as ~0. Since the sign of n enters
+/// twice, σ_rr = r̂·σ·r̂ and τ = (σ·r̂)_tangential on both boundaries (σ_rr positive = tension, σ includes -p).
 ///
 /// The operator diagonal depends on the geometry only and is assembled once on construction. compute() is
 /// meant to be called only on output steps. Everything runs in the default execution space.
@@ -554,8 +596,12 @@ class BoundaryRadialStressCBF
         for ( int i = 0; i < 4; ++i )
             cg_tmps_.emplace_back( "cbf_cg_tmp_" + std::to_string( i ), domain, ownership_mask );
 
-        sigma_rr_surface_ = grid::Grid3DDataScalar< ScalarType >( "sigma_rr_surface", num_subdomains, nx, nx );
-        sigma_rr_cmb_     = grid::Grid3DDataScalar< ScalarType >( "sigma_rr_cmb", num_subdomains, nx, nx );
+        for ( int b = 0; b < 2; ++b )
+        {
+            const std::string suffix = ( b == SURFACE ) ? "_surface" : "_cmb";
+            sigma_rr_[b] = grid::Grid3DDataScalar< ScalarType >( "sigma_rr" + suffix, num_subdomains, nx, nx );
+            tau_xyz_[b]  = grid::Grid3DDataVec< ScalarType, 3 >( "tau_xyz" + suffix, num_subdomains, nx, nx );
+        }
     }
 
     BoundaryRadialStressCBF( const BoundaryRadialStressCBF& )            = delete;
@@ -563,14 +609,65 @@ class BoundaryRadialStressCBF
     BoundaryRadialStressCBF( BoundaryRadialStressCBF&& )                 = delete;
     BoundaryRadialStressCBF& operator=( BoundaryRadialStressCBF&& )      = delete;
 
-    /// @brief Computes σ_rr on both boundaries from the momentum residual R (see class description).
+    /// @brief Computes σ_rr and τ on both boundaries from the momentum residual R (see class description).
     void compute( const linalg::VectorW1Vec< ScalarType >& residual )
     {
-        compute_cbf_rhs( rhs_.grid_data(), residual.grid_data(), coords_shell_, boundary_mask_ );
+        max_cg_iterations_   = 0;
+        max_cg_rel_residual_ = 0.0;
+
+        // Radial stress. Its right-hand side norm sets the stress scale for all four solves.
+        compute_cbf_rhs( rhs_.grid_data(), residual.grid_data(), coords_shell_, boundary_mask_, -1 );
+        Kokkos::fence();
+        rhs_scale_ = std::sqrt( linalg::dot( rhs_, rhs_ ) );
+        const double absolute_tolerance =
+            rhs_scale_ > 0.0 ? relative_tolerance_ * rhs_scale_ : std::numeric_limits< double >::min();
+
+        solve_mass_system( residual, -1, absolute_tolerance );
+        extract_cbf_boundary_layer( sigma_rr_[SURFACE], solution_.grid_data(), boundary_mask_, true );
+        extract_cbf_boundary_layer( sigma_rr_[CMB], solution_.grid_data(), boundary_mask_, false );
+
+        // Tangential traction, one cartesian component at a time. These solves stop at the same *absolute*
+        // tolerance as the radial one: for free slip the right-hand side is round-off only, and reducing it
+        // relative to itself would ask for accuracy below machine precision (CG then drifts).
+        for ( int d = 0; d < 3; ++d )
+        {
+            solve_mass_system( residual, d, absolute_tolerance );
+            extract_cbf_boundary_layer_component( tau_xyz_[SURFACE], d, solution_.grid_data(), boundary_mask_, true );
+            extract_cbf_boundary_layer_component( tau_xyz_[CMB], d, solution_.grid_data(), boundary_mask_, false );
+        }
+        Kokkos::fence();
+
+        util::logroot << "CBF consistent boundary mass CG (4 solves): max " << max_cg_iterations_
+                      << " iterations, max residual relative to the sigma_rr rhs " << max_cg_rel_residual_
+                      << std::endl;
+        if ( max_cg_iterations_ >= max_iterations_ )
+            util::logroot << "WARNING: CBF boundary mass CG reached the maximum number of iterations ("
+                          << max_iterations_ << ")." << std::endl;
+    }
+
+    const grid::Grid3DDataScalar< ScalarType >& sigma_rr_surface() const { return sigma_rr_[SURFACE]; }
+    const grid::Grid3DDataScalar< ScalarType >& sigma_rr_cmb() const { return sigma_rr_[CMB]; }
+
+    /// @brief Tangential traction τ (cartesian x, y, z) on the surface / CMB.
+    const grid::Grid3DDataVec< ScalarType, 3 >& tau_xyz_surface() const { return tau_xyz_[SURFACE]; }
+    const grid::Grid3DDataVec< ScalarType, 3 >& tau_xyz_cmb() const { return tau_xyz_[CMB]; }
+
+  private:
+    static constexpr int SURFACE = 0;
+    static constexpr int CMB     = 1;
+
+    /// @brief Solves M x = b for the rhs selected by `component` (see compute_cbf_rhs()) with PCG, stopping at
+    ///        the relative tolerance or at `absolute_tolerance`, whichever comes first; result in solution_.
+    void solve_mass_system(
+        const linalg::VectorW1Vec< ScalarType >& residual,
+        const int                                component,
+        const double                             absolute_tolerance )
+    {
+        compute_cbf_rhs( rhs_.grid_data(), residual.grid_data(), coords_shell_, boundary_mask_, component );
         Kokkos::fence();
 
         Solver solver(
-            linalg::solvers::IterativeSolverParameters{ max_iterations_, relative_tolerance_, 1e-30 },
+            linalg::solvers::IterativeSolverParameters{ max_iterations_, relative_tolerance_, absolute_tolerance },
             cg_statistics_,
             cg_tmps_,
             *preconditioner_ );
@@ -580,18 +677,11 @@ class BoundaryRadialStressCBF
         cg_statistics_->clear();
         linalg::solvers::solve( solver, mass_, solution_, rhs_ );
 
-        log_cg_convergence();
-
-        extract_cbf_boundary_layer( sigma_rr_surface_, solution_.grid_data(), boundary_mask_, true );
-        extract_cbf_boundary_layer( sigma_rr_cmb_, solution_.grid_data(), boundary_mask_, false );
-        Kokkos::fence();
+        track_cg_convergence();
     }
 
-    const grid::Grid3DDataScalar< ScalarType >& sigma_rr_surface() const { return sigma_rr_surface_; }
-    const grid::Grid3DDataScalar< ScalarType >& sigma_rr_cmb() const { return sigma_rr_cmb_; }
-
-  private:
-    void log_cg_convergence() const
+    /// @brief Updates the maximum iteration count and residual (relative to the σ_rr rhs) over the solves.
+    void track_cg_convergence()
     {
         const auto& rows = cg_statistics_->rows();
         if ( rows.empty() )
@@ -599,17 +689,14 @@ class BoundaryRadialStressCBF
 
         const auto& last = rows.back();
         const auto  it   = last.find( "iteration" );
-        const auto  rr   = last.find( "relative_residual" );
-        if ( it == last.end() || rr == last.end() )
+        const auto  ar   = last.find( "absolute_residual" );
+        if ( it == last.end() || ar == last.end() )
             return;
 
-        const int*    iterations = std::get_if< int >( &it->second );
-        const double* rel_res    = std::get_if< double >( &rr->second );
-        util::logroot << "CBF consistent boundary mass CG: " << ( iterations ? *iterations : -1 )
-                      << " iterations, relative residual " << ( rel_res ? *rel_res : -1.0 ) << std::endl;
-        if ( iterations && *iterations >= max_iterations_ )
-            util::logroot << "WARNING: CBF boundary mass CG reached the maximum number of iterations ("
-                          << max_iterations_ << ")." << std::endl;
+        if ( const int* iterations = std::get_if< int >( &it->second ) )
+            max_cg_iterations_ = std::max( max_cg_iterations_, *iterations );
+        if ( const double* abs_res = std::get_if< double >( &ar->second ); abs_res && rhs_scale_ > 0.0 )
+            max_cg_rel_residual_ = std::max( max_cg_rel_residual_, *abs_res / rhs_scale_ );
     }
 
     grid::Grid3DDataVec< ScalarType, 3 >                     coords_shell_;
@@ -625,9 +712,13 @@ class BoundaryRadialStressCBF
     std::unique_ptr< Preconditioner >                   preconditioner_;
     int                                                 max_iterations_;
     double                                              relative_tolerance_;
+    double                                              rhs_scale_           = 0.0;
+    int                                                 max_cg_iterations_   = 0;
+    double                                              max_cg_rel_residual_ = 0.0;
 
-    grid::Grid3DDataScalar< ScalarType > sigma_rr_surface_;
-    grid::Grid3DDataScalar< ScalarType > sigma_rr_cmb_;
+    // Index 0: surface, 1: CMB
+    grid::Grid3DDataScalar< ScalarType > sigma_rr_[2];
+    grid::Grid3DDataVec< ScalarType, 3 > tau_xyz_[2];
 };
 
 } // namespace terra::mantlecirculation

@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "grid/grid_types.hpp"
@@ -245,6 +246,8 @@ inline Result<> compute_and_write_velocity_radial_profiles(
 /// faces of the wedges) and a step_<time>.xmf file per write() call to open in Paraview. Only subdomains that
 /// touch the boundary contribute; like io::XDMFOutput, nodes on subdomain interfaces are duplicated.
 ///
+/// Fields are Grid3DDataScalar indexed (local_subdomain, x, y), one binary file per field and write() call.
+///
 /// Each rank writes its contiguous chunk of the binary files with MPI-IO; the offsets of the chunks are the
 /// exclusive prefix sums (MPI_Scan) of the local node / triangle counts.
 ///
@@ -291,6 +294,14 @@ class BoundaryXDMFOutput
 
     void set_pad_width( const int pad_width ) { pad_width_ = pad_width; }
 
+    /// @brief Registers a field. Its Kokkos label is used as the field name. Values are multiplied by
+    ///        scale_factor on output (e.g. for redimensionalisation); the field itself is not modified.
+    void add( const Grid3DDataScalar< ScalarType >& data, const ScalarType scale_factor = ScalarType( 1 ) )
+    {
+        // Persistent host mirror: allocated once here (aliases `data` if it is host-accessible already).
+        fields_.push_back( { data, Kokkos::create_mirror_view( Kokkos::HostSpace{}, data ), scale_factor } );
+    }
+
     void write( const int time )
     {
         using util::XML;
@@ -314,6 +325,25 @@ class BoundaryXDMFOutput
         grid.add_child(
             XML( "Topology", { { "Type", "Triangle" }, { "NumberOfElements", std::to_string( elements_global_ ) } } )
                 .add_child( data_item( "Int", 8, std::to_string( elements_global_ ) + " 3", "topology.bin" ) ) );
+
+        for ( auto& [data, host, scale_factor] : fields_ )
+        {
+            // Only the (small) boundary field is copied; no-op if host and device memory coincide.
+            Kokkos::deep_copy( host, data );
+
+            buffer_.clear();
+            for ( const int sd : boundary_subdomains_ )
+                for ( int y = 0; y < nx_; ++y )
+                    for ( int x = 0; x < nx_; ++x )
+                        buffer_.push_back( static_cast< float >( host( sd, x, y ) * scale_factor ) );
+
+            const std::string file_base = data.label() + "_" + time_str + ".bin";
+            write_collectively( file_base, buffer_, nodes_offset_ );
+
+            grid.add_child(
+                XML( "Attribute", { { "Name", data.label() }, { "AttributeType", "Scalar" }, { "Center", "Node" } } )
+                    .add_child( data_item( "Float", 4, std::to_string( nodes_global_ ), file_base ) ) );
+        }
 
         auto xml = XML( "Xdmf", { { "Version", "2.0" } } );
         xml.add_child( XML( "Domain" ).add_child( grid ) );
@@ -406,6 +436,17 @@ class BoundaryXDMFOutput
     int64_t            elements_offset_ = 0;
     int64_t            nodes_global_    = 0;
     int64_t            elements_global_ = 0;
+
+    using HostField =
+        decltype( Kokkos::create_mirror_view( Kokkos::HostSpace{}, std::declval< Grid3DDataScalar< ScalarType > >() ) );
+    struct Field
+    {
+        Grid3DDataScalar< ScalarType > data;
+        HostField                      host;
+        ScalarType                     scale_factor;
+    };
+    std::vector< Field > fields_;
+    std::vector< float > buffer_; // host-side output buffer, reused across writes
 
     int  pad_width_            = 1;
     bool first_write_happened_ = false;

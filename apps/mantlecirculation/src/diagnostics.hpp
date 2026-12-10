@@ -367,6 +367,85 @@ inline void extract_cbf_boundary_layer_component(
         } );
 }
 
+/// @brief Splits the tangential traction τ (cartesian, (subdomain, x, y, 3)) into the local east and north
+///        components and its magnitude. τ is first projected onto the tangent plane once more (the mass solve
+///        mixes neighbouring nodes with slightly different normals). With r̂ = (sinθ cosφ, sinθ sinφ, cosθ):
+///        τ_east = τ · φ̂ = σ_rφ and τ_north = τ · (r̂ × φ̂) = -σ_rθ. At the poles φ̂ := ŷ.
+inline void compute_tangential_traction_components(
+    grid::Grid3DDataScalar< ScalarType >&                           tau_east,
+    grid::Grid3DDataScalar< ScalarType >&                           tau_north,
+    grid::Grid3DDataScalar< ScalarType >&                           tau_magnitude,
+    const grid::Grid3DDataVec< ScalarType, 3 >&                     tau_xyz,
+    const grid::Grid3DDataVec< ScalarType, 3 >&                     coords_shell,
+    const grid::Grid4DDataScalar< grid::shell::ShellBoundaryFlag >& boundary_mask,
+    const bool                                                      at_surface )
+{
+    const int num_subdomains = static_cast< int >( tau_xyz.extent( 0 ) );
+    const int nx             = static_cast< int >( tau_xyz.extent( 1 ) );
+    const int nr             = static_cast< int >( boundary_mask.extent( 3 ) );
+
+    const int  r_b = at_surface ? ( nr - 1 ) : 0;
+    const auto expected_flag =
+        at_surface ? grid::shell::ShellBoundaryFlag::SURFACE : grid::shell::ShellBoundaryFlag::CMB;
+
+    Kokkos::parallel_for(
+        "cbf_tangential_traction_components",
+        Kokkos::MDRangePolicy< Kokkos::Rank< 3 > >( { 0, 0, 0 }, { num_subdomains, nx, nx } ),
+        KOKKOS_LAMBDA( const int sd, const int x, const int y ) {
+            if ( boundary_mask( sd, x, y, r_b ) != expected_flag )
+            {
+                tau_east( sd, x, y )      = ScalarType( 0 );
+                tau_north( sd, x, y )     = ScalarType( 0 );
+                tau_magnitude( sd, x, y ) = ScalarType( 0 );
+                return;
+            }
+
+            dense::Vec< ScalarType, 3 > r_hat, tau;
+            for ( int d = 0; d < 3; ++d )
+            {
+                r_hat( d ) = coords_shell( sd, x, y, d );
+                tau( d )   = tau_xyz( sd, x, y, d );
+            }
+            r_hat = r_hat.normalized();
+
+            const ScalarType tau_dot_r = tau.dot( r_hat );
+            for ( int d = 0; d < 3; ++d )
+                tau( d ) -= tau_dot_r * r_hat( d );
+
+            // φ̂ = (-sinφ, cosφ, 0) = (-y, x, 0) / sqrt(x² + y²); undefined at the poles, use ŷ there.
+            const ScalarType            s = Kokkos::sqrt( r_hat( 0 ) * r_hat( 0 ) + r_hat( 1 ) * r_hat( 1 ) );
+            dense::Vec< ScalarType, 3 > e_east;
+            e_east( 0 ) = s > ScalarType( 1e-12 ) ? -r_hat( 1 ) / s : ScalarType( 0 );
+            e_east( 1 ) = s > ScalarType( 1e-12 ) ? r_hat( 0 ) / s : ScalarType( 1 );
+            e_east( 2 ) = ScalarType( 0 );
+            const dense::Vec< ScalarType, 3 > e_north = r_hat.cross( e_east );
+
+            tau_east( sd, x, y )      = tau.dot( e_east );
+            tau_north( sd, x, y )     = tau.dot( e_north );
+            tau_magnitude( sd, x, y ) = tau.norm();
+        } );
+}
+
+/// @brief Global max |field| over a (subdomain, x, y) boundary field (all ranks).
+inline ScalarType global_max_abs( const grid::Grid3DDataScalar< ScalarType >& field )
+{
+    ScalarType local_max = 0;
+    Kokkos::parallel_reduce(
+        "cbf_max_abs",
+        Kokkos::MDRangePolicy< Kokkos::Rank< 3 > >(
+            { 0, 0, 0 },
+            { static_cast< int >( field.extent( 0 ) ),
+              static_cast< int >( field.extent( 1 ) ),
+              static_cast< int >( field.extent( 2 ) ) } ),
+        KOKKOS_LAMBDA( const int sd, const int x, const int y, ScalarType& m ) {
+            m = Kokkos::max( m, Kokkos::abs( field( sd, x, y ) ) );
+        },
+        Kokkos::Max< ScalarType >( local_max ) );
+
+    MPI_Allreduce( MPI_IN_PLACE, &local_max, 1, mpi::mpi_datatype< ScalarType >(), MPI_MAX, MPI_COMM_WORLD );
+    return local_max;
+}
+
 /// @brief dst_i = src_i (or 1 with `diagonal_only`) for all nodes that are not on the surface or the CMB
 ///        (identity rows of the CBF operator).
 inline void set_cbf_identity_rows(
@@ -395,8 +474,9 @@ inline void set_cbf_identity_rows(
 ///   component = 0, 1, 2: b_i = ±( R_i - (R_i · r̂_i) r̂_i )_component        (-> τ = σ·r̂ - σ_rr r̂)
 ///
 /// The sign ± = r̂ · n makes both results independent of the orientation of n. R is projected onto the tangent
-/// plane node by node *before* the mass solve, so a residual without tangential part (free slip) gives exactly
-/// τ = 0 up to the solver tolerances.
+/// plane of r̂ node by node *before* the mass solve, so a residual that is parallel to r̂ gives τ = 0 up to the
+/// solver tolerances. Note that free slip is enforced along the consistent (B^T 1) normals, not along r̂, so for
+/// free slip τ is not exactly zero but an O(h) discretization error (see BoundaryRadialStressCBF).
 inline void compute_cbf_rhs(
     grid::Grid4DDataScalar< ScalarType >&                           rhs,
     const grid::Grid4DDataVec< ScalarType, 3 >&                     residual,
@@ -529,7 +609,7 @@ static_assert( linalg::OperatorLike< CBFBoundaryMassOperator > );
 
 /// @brief Nodal boundary stresses on the surface and the CMB via the consistent boundary flux (CBF) method
 ///        (Zhong, Gurnis & Hulbert 1993): the radial stress σ_rr = r̂ · σ · r̂ and the tangential (shear)
-///        traction τ = σ · r̂ - σ_rr r̂ (cartesian components).
+///        traction τ = σ · r̂ - σ_rr r̂, output as τ_east = σ_rφ, τ_north = -σ_rθ and |τ|.
 ///
 /// Instead of differentiating the FE velocity at the boundary (which is only O(h) accurate and ignores the
 /// body force), the traction is recovered from the momentum residual of the discrete solution:
@@ -547,8 +627,15 @@ static_assert( linalg::OperatorLike< CBFBoundaryMassOperator > );
 /// (CBFBoundaryMassOperator). For P1 mass matrices the Jacobi preconditioned condition number is bounded
 /// independently of the mesh size, so CG needs only a few tens of iterations at any resolution. All four solves
 /// stop at the same absolute tolerance, relative_tolerance * ||rhs of the σ_rr solve||, so τ is accurate
-/// relative to the stress scale; a τ below that level (free slip) comes out as ~0. Since the sign of n enters
+/// relative to the stress scale (and a vanishing tangential rhs does not ask for accuracy below round-off). Since the sign of n enters
 /// twice, σ_rr = r̂·σ·r̂ and τ = (σ·r̂)_tangential on both boundaries (σ_rr positive = tension, σ includes -p).
+///
+/// Expected behaviour: with no-slip (Dirichlet) boundaries τ is the (non-zero) shear traction; with free-slip
+/// boundaries τ ≈ 0. Free slip is enforced along the consistent (B^T 1) normals of the faceted mesh, while τ is
+/// the part of R tangential to r̂, so the small angle between the two normals leaks a fraction of the normal
+/// force into τ. This is an O(h) discretization error, e.g. for a Y_2^0 forcing max|τ| / max|σ_rr| = 2-3.5% at
+/// refinement level 3 and 1.7-1.8% at level 4. The same O(h) error shows up as small oscillations in τ with
+/// no-slip boundaries. compute() logs max|σ_rr| and max|τ| per boundary to make that check easy.
 ///
 /// The operator diagonal depends on the geometry only and is assembled once on construction. compute() is
 /// meant to be called only on output steps. Everything runs in the default execution space.
@@ -599,8 +686,11 @@ class BoundaryRadialStressCBF
         for ( int b = 0; b < 2; ++b )
         {
             const std::string suffix = ( b == SURFACE ) ? "_surface" : "_cmb";
-            sigma_rr_[b] = grid::Grid3DDataScalar< ScalarType >( "sigma_rr" + suffix, num_subdomains, nx, nx );
-            tau_xyz_[b]  = grid::Grid3DDataVec< ScalarType, 3 >( "tau_xyz" + suffix, num_subdomains, nx, nx );
+            sigma_rr_[b]  = grid::Grid3DDataScalar< ScalarType >( "sigma_rr" + suffix, num_subdomains, nx, nx );
+            tau_xyz_[b]   = grid::Grid3DDataVec< ScalarType, 3 >( "tau_xyz" + suffix, num_subdomains, nx, nx );
+            tau_east_[b]  = grid::Grid3DDataScalar< ScalarType >( "tau_east" + suffix, num_subdomains, nx, nx );
+            tau_north_[b] = grid::Grid3DDataScalar< ScalarType >( "tau_north" + suffix, num_subdomains, nx, nx );
+            tau_mag_[b]   = grid::Grid3DDataScalar< ScalarType >( "tau_magnitude" + suffix, num_subdomains, nx, nx );
         }
     }
 
@@ -635,6 +725,10 @@ class BoundaryRadialStressCBF
             extract_cbf_boundary_layer_component( tau_xyz_[SURFACE], d, solution_.grid_data(), boundary_mask_, true );
             extract_cbf_boundary_layer_component( tau_xyz_[CMB], d, solution_.grid_data(), boundary_mask_, false );
         }
+
+        for ( int b = 0; b < 2; ++b )
+            compute_tangential_traction_components(
+                tau_east_[b], tau_north_[b], tau_mag_[b], tau_xyz_[b], coords_shell_, boundary_mask_, b == SURFACE );
         Kokkos::fence();
 
         util::logroot << "CBF consistent boundary mass CG (4 solves): max " << max_cg_iterations_
@@ -643,6 +737,16 @@ class BoundaryRadialStressCBF
         if ( max_cg_iterations_ >= max_iterations_ )
             util::logroot << "WARNING: CBF boundary mass CG reached the maximum number of iterations ("
                           << max_iterations_ << ")." << std::endl;
+
+        for ( int b = 0; b < 2; ++b )
+        {
+            const ScalarType max_sigma = global_max_abs( sigma_rr_[b] );
+            const ScalarType max_tau   = global_max_abs( tau_mag_[b] );
+            util::logroot << "CBF " << ( b == SURFACE ? "surface" : "CMB    " ) << ": max|sigma_rr| = " << max_sigma
+                          << ", max|tau| = " << max_tau << ", max|tau| / max|sigma_rr| = "
+                          << ( max_sigma > ScalarType( 0 ) ? max_tau / max_sigma : ScalarType( 0 ) )
+                          << " (nondimensional)" << std::endl;
+        }
     }
 
     const grid::Grid3DDataScalar< ScalarType >& sigma_rr_surface() const { return sigma_rr_[SURFACE]; }
@@ -651,6 +755,14 @@ class BoundaryRadialStressCBF
     /// @brief Tangential traction τ (cartesian x, y, z) on the surface / CMB.
     const grid::Grid3DDataVec< ScalarType, 3 >& tau_xyz_surface() const { return tau_xyz_[SURFACE]; }
     const grid::Grid3DDataVec< ScalarType, 3 >& tau_xyz_cmb() const { return tau_xyz_[CMB]; }
+
+    /// @brief Tangential traction τ_east = σ_rφ, τ_north = -σ_rθ and |τ| on the surface / CMB.
+    const grid::Grid3DDataScalar< ScalarType >& tau_east_surface() const { return tau_east_[SURFACE]; }
+    const grid::Grid3DDataScalar< ScalarType >& tau_north_surface() const { return tau_north_[SURFACE]; }
+    const grid::Grid3DDataScalar< ScalarType >& tau_magnitude_surface() const { return tau_mag_[SURFACE]; }
+    const grid::Grid3DDataScalar< ScalarType >& tau_east_cmb() const { return tau_east_[CMB]; }
+    const grid::Grid3DDataScalar< ScalarType >& tau_north_cmb() const { return tau_north_[CMB]; }
+    const grid::Grid3DDataScalar< ScalarType >& tau_magnitude_cmb() const { return tau_mag_[CMB]; }
 
   private:
     static constexpr int SURFACE = 0;
@@ -719,6 +831,9 @@ class BoundaryRadialStressCBF
     // Index 0: surface, 1: CMB
     grid::Grid3DDataScalar< ScalarType > sigma_rr_[2];
     grid::Grid3DDataVec< ScalarType, 3 > tau_xyz_[2];
+    grid::Grid3DDataScalar< ScalarType > tau_east_[2];
+    grid::Grid3DDataScalar< ScalarType > tau_north_[2];
+    grid::Grid3DDataScalar< ScalarType > tau_mag_[2];
 };
 
 } // namespace terra::mantlecirculation

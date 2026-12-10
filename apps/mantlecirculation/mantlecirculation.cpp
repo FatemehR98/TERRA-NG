@@ -330,7 +330,8 @@ Result<> run( const Parameters& prm )
         xdmf_output_pressure->add( u.block_2().grid_data() ); // Pressure
     }
 
-    // Radial stress on surface and CMB (consistent boundary flux), each written as a 2D boundary mesh.
+    // Radial stress and tangential traction on surface and CMB (consistent boundary flux), each written as a 2D
+    // boundary mesh.
     std::optional< BoundaryRadialStressCBF > radial_stress;
     std::optional< BoundaryXDMFOutput >      xdmf_output_surface;
     std::optional< BoundaryXDMFOutput >      xdmf_output_cmb;
@@ -367,6 +368,11 @@ Result<> run( const Parameters& prm )
                 at_surface,
                 coords_scale_factor );
             out->add( at_surface ? radial_stress->sigma_rr_surface() : radial_stress->sigma_rr_cmb(), stress_scale );
+            // Tangential traction: τ_east = σ_rφ, τ_north = -σ_rθ, |τ| (≈ 0 for free slip).
+            out->add( at_surface ? radial_stress->tau_east_surface() : radial_stress->tau_east_cmb(), stress_scale );
+            out->add( at_surface ? radial_stress->tau_north_surface() : radial_stress->tau_north_cmb(), stress_scale );
+            out->add(
+                at_surface ? radial_stress->tau_magnitude_surface() : radial_stress->tau_magnitude_cmb(), stress_scale );
             out->set_pad_width( static_cast< int >( pad_width ) );
         }
     }
